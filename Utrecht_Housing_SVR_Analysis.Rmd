@@ -1,0 +1,411 @@
+---
+title: "Utrecht Housing Price Prediction - SVR Analysis"
+author: "Elif Avcu"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+---
+
+# 1. Introduction
+
+This project develops a Support Vector Regression (SVR) model to predict housing prices in Utrecht, utilizing a dataset of 153 homes with 23 distinct features.
+
+
+# 2. Setup and Data Loading
+
+```{r message=FALSE, warning=FALSE}
+options(encoding = "UTF-8")
+Sys.setlocale("LC_ALL", "English")
+
+# 2. Loading Libraries
+
+library(e1071)    # SVR algorithm
+library(caret)    # Model tuning
+library(ggplot2)  # Data visualization
+library(dplyr)    # Data manipulation
+library(tidyr)    # Data tidying
+library(corrplot) # Correlation plots
+library(scales)   # Axis formatting
+library(Metrics)  # Model performance metrics
+```
+
+```{r}
+housing <- read.csv("2025-housing-dataset-alldata.csv", fileEncoding = "UTF-8")
+
+colnames(housing) <- c("id", "zipcode4", "zipcode6", "zipcode6id", "housetype",
+                       "lot_area", "house_area", "garden_size", "rooms", "bathrooms",
+                       "latitude", "longitude", "buildyear", "retailvalue",
+                       "askingprice", "energylabel", "energyeff", "valuationdate",
+                       "street", "subdistrict", "district", "city", "dist_from_train")
+
+cat("Dataset:", nrow(housing), "rows,", ncol(housing), "columns\n\n")
+summary(housing[, c("askingprice", "house_area", "rooms", "bathrooms", "buildyear")])
+```
+
+# 3. Missing Value Analysis
+
+```{r}
+missing_summary <- sapply(housing, function(x) sum(is.na(x) | x == "" | x == "Unspecified"))
+missing_pct <- round(100 * missing_summary / nrow(housing), 2)
+missing_df <- data.frame(Variable = names(missing_summary),
+                         Missing = missing_summary,
+                         Percentage = missing_pct)
+missing_df[missing_df$Missing > 0, ]
+```
+
+## 3.1 Missing Value Imputation
+
+Since I have limited data (153 observations), I use imputation instead of deletion to preserve sample size.
+
+```{r}
+# Function to get mode for categorical variables
+get_mode <- function(x) {
+  x <- x[!is.na(x) & x != "" & x != "Unspecified"]
+  if(length(x) == 0) return(NA)
+  ux <- unique(x)
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+# Impute numeric variables with median
+numeric_cols <- c("lot_area", "garden_size", "buildyear", "retailvalue",
+                  "latitude", "longitude", "dist_from_train")
+
+for(col in numeric_cols) {
+  if(col %in% names(housing)) {
+    housing[[col]] <- as.numeric(as.character(housing[[col]]))
+    median_val <- median(housing[[col]], na.rm = TRUE)
+    na_count <- sum(is.na(housing[[col]]))
+    if(na_count > 0) {
+      housing[[col]][is.na(housing[[col]])] <- median_val
+      cat(col, ": Imputed", na_count, "missing values with median =", round(median_val, 2), "\n")
+    }
+  }
+}
+
+# Impute categorical variables with mode
+categorical_cols <- c("energylabel", "housetype", "subdistrict", "district")
+
+for(col in categorical_cols) {
+  if(col %in% names(housing)) {
+    # Replace empty strings and "Unspecified" with NA first
+    housing[[col]][housing[[col]] == "" | housing[[col]] == "Unspecified"] <- NA
+    mode_val <- get_mode(housing[[col]])
+    na_count <- sum(is.na(housing[[col]]))
+    if(na_count > 0 && !is.na(mode_val)) {
+      housing[[col]][is.na(housing[[col]])] <- mode_val
+      cat(col, ": Imputed", na_count, "missing values with mode =", mode_val, "\n")
+    }
+  }
+}
+
+# Verify imputation
+cat("\n--- After Imputation ---\n")
+remaining_na <- sapply(housing, function(x) sum(is.na(x)))
+if(sum(remaining_na) == 0) {
+  cat("All missing values have been handled successfully!\n")
+} else {
+  cat("Remaining missing values:\n")
+  print(remaining_na[remaining_na > 0])
+}
+```
+
+# 4. Exploratory Data Analysis
+
+## 4.1 Price Distribution
+
+```{r}
+ggplot(housing, aes(x = askingprice)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 40, fill = "steelblue", color = "white") +
+  geom_density(color = "darkred", linewidth = 1) +
+  scale_x_continuous(labels = comma) +
+  labs(title = "Distribution of Housing Prices", x = "Asking Price (k EUR)", y = "Density") +
+  theme_minimal()
+```
+
+## 4.2 Price vs House Area
+
+```{r}
+ggplot(housing, aes(x = house_area, y = askingprice)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  geom_smooth(method = "lm", color = "darkred", se = TRUE) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Price vs House Area", x = "House Area (sq.m)", y = "Asking Price (k EUR)") +
+  theme_minimal()
+```
+
+## 4.3 Price by Property Type
+
+```{r}
+ggplot(housing, aes(x = housetype, y = askingprice, fill = housetype)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Price by Property Type", x = "Property Type", y = "Asking Price (k EUR)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+## 4.4 Price by Energy Label
+
+```{r}
+ggplot(housing, aes(x = energylabel, y = askingprice, fill = energylabel)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Price by Energy Label", x = "Energy Label", y = "Asking Price (k EUR)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+## 4.5 Geographic Distribution (Scatter Plot)
+
+```{r}
+ggplot(housing, aes(x = longitude, y = latitude, color = askingprice)) +
+  geom_point(alpha = 0.7, size = 2) +
+  scale_color_gradient(low = "blue", high = "red", labels = comma) +
+  labs(title = "Geographic Price Distribution", x = "Longitude", y = "Latitude", color = "Price (k EUR)") +
+  theme_minimal()
+```
+
+## 4.6 Correlation Heatmap
+
+```{r fig.width=9, fig.height=7}
+numeric_vars <- housing %>%
+  select(askingprice, house_area, lot_area, rooms, bathrooms,
+         buildyear, latitude, longitude, dist_from_train) %>%
+  mutate(across(everything(), as.numeric))
+
+cor_matrix <- cor(numeric_vars, use = "complete.obs")
+corrplot(cor_matrix, method = "color", type = "upper",
+         tl.col = "black", tl.srt = 45,
+         addCoef.col = "black", number.cex = 0.7)
+```
+
+# 5. Data Preparation
+
+```{r}
+# Create age feature
+housing$age <- as.numeric(format(Sys.Date(), "%Y")) - housing$buildyear
+
+# Remove outliers using IQR
+Q1 <- quantile(housing$askingprice, 0.25, na.rm = TRUE)
+Q3 <- quantile(housing$askingprice, 0.75, na.rm = TRUE)
+IQR_val <- Q3 - Q1
+
+housing_clean <- housing %>%
+  filter(askingprice >= (Q1 - 1.5 * IQR_val) & askingprice <= (Q3 + 1.5 * IQR_val))
+
+cat("Rows before outlier removal:", nrow(housing), "\n")
+cat("Rows after outlier removal:", nrow(housing_clean), "\n")
+```
+
+# 6. Feature Selection
+
+```{r}
+features <- c("house_area", "lot_area", "rooms", "bathrooms",
+              "age", "latitude", "longitude", "dist_from_train")
+
+housing_model <- housing_clean %>%
+  select(askingprice, all_of(features))
+
+# Check for any remaining NAs (should be minimal after imputation)
+remaining_na_model <- sum(!complete.cases(housing_model))
+if(remaining_na_model > 0) {
+  cat("Note:", remaining_na_model, "rows with remaining NAs in target variable - removing\n")
+  housing_model <- housing_model[complete.cases(housing_model), ]
+}
+
+cat("Final dataset for modeling:", nrow(housing_model), "observations\n")
+cat("Features used:", paste(features, collapse = ", "), "\n")
+```
+
+# 7. Feature Scaling
+
+The scaling process is necessary to eliminate irregularities between very large and very small data points. The median values have been pulled toward zero to eliminate large differences between them, and a suitable environment has been prepared for model training.
+
+```{r}
+preProcValues <- preProcess(housing_model[, features], method = c("center", "scale"))
+housing_scaled <- predict(preProcValues, housing_model)
+
+cat("Scaled Features Summary:\n")
+round(sapply(housing_scaled[, features], function(x) c(Mean = mean(x), SD = sd(x))), 3)
+```
+
+# 8. Train/Test Split
+
+```{r}
+set.seed(123)
+trainIndex <- createDataPartition(housing_scaled$askingprice, p = 0.75, list = FALSE)
+train <- housing_scaled[trainIndex, ]
+test <- housing_scaled[-trainIndex, ]
+
+cat("Training set:", nrow(train), "observations\n")
+cat("Test set:", nrow(test), "observations\n")
+```
+
+# 9. SVR Model Building
+
+## 9.1 SVR Concepts
+
+- **Epsilon-tube:** Margin of tolerance where no penalty is given to errors
+- **Support Vectors:** Data points on the boundary that define the regression function
+- **Cost (C):** Higher C = less tolerance for errors, risk of overfitting
+- **Gamma:** Higher gamma = closer fit, more complex boundary
+- **RBF Kernel:** Maps data to higher dimensional space for non-linear relationships
+
+## 9.2 Initial Model
+
+```{r}
+model_svr <- svm(askingprice ~ .,
+                 data = train,
+                 type = "eps-regression",
+                 kernel = "radial",
+                 cost = 10,
+                 gamma = 0.1,
+                 epsilon = 0.1)
+
+cat("Initial Model Summary:\n")
+cat("- Kernel: RBF (Radial)\n")
+cat("- Support Vectors:", model_svr$tot.nSV, "(", round(100 * model_svr$tot.nSV / nrow(train), 1), "%)\n")
+```
+
+## 9.3 Hyperparameter Tuning
+
+```{r}
+set.seed(123)
+tune_result <- tune(svm,
+                    askingprice ~ .,
+                    data = train,
+                    kernel = "radial",
+                    ranges = list(
+                      cost = c(1, 10, 100, 1000),
+                      gamma = c(0.01, 0.1, 0.5, 1),
+                      epsilon = c(0.01, 0.1, 0.5)
+                    ),
+                    tunecontrol = tune.control(cross = 10))
+
+cat("=== OPTIMAL PARAMETERS ===\n")
+cat("Cost (C):", tune_result$best.parameters$cost, "\n")
+cat("Gamma:", tune_result$best.parameters$gamma, "\n")
+cat("Epsilon:", tune_result$best.parameters$epsilon, "\n")
+cat("CV Error:", round(tune_result$best.performance, 4), "\n")
+```
+
+# 10. Final Model
+
+```{r}
+model_final <- tune_result$best.model
+
+cat("=== FINAL MODEL ===\n")
+cat("Type: eps-regression\n")
+cat("Kernel: RBF (Radial)\n")
+cat("Support Vectors:", model_final$tot.nSV, "\n")
+cat("Parameters: C =", tune_result$best.parameters$cost,
+    ", gamma =", tune_result$best.parameters$gamma,
+    ", epsilon =", tune_result$best.parameters$epsilon, "\n")
+```
+
+# 11. Model Evaluation
+
+## 11.1 Performance Metrics
+
+```{r}
+predictions <- predict(model_final, test)
+
+rmse_val <- rmse(test$askingprice, predictions)
+mae_val <- mae(test$askingprice, predictions)
+mape_val <- mean(abs((test$askingprice - predictions) / test$askingprice)) * 100
+r2_val <- cor(test$askingprice, predictions)^2
+
+metrics_df <- data.frame(
+  Metric = c("RMSE", "MAE", "MAPE", "R-squared"),
+  Value = c(paste(round(rmse_val, 2), "k EUR"),
+            paste(round(mae_val, 2), "k EUR"),
+            paste(round(mape_val, 2), "%"),
+            round(r2_val, 4))
+)
+print(metrics_df, row.names = FALSE)
+```
+- **R-squared** score shows accuracy. It means the model explains 78.7% of the variation in housing prices. A score closer to 1.0 is perfect, so 0.79 is a strong result.
+- **MAPE (Mean Absolute Percentage Error)** shows the percentage error. On average, the price predictions are off by about 12.7% from the actual price.
+- **MAE (Mean Absolute Error)** is the average error in cash. It means a typical prediction is about +/- €58k away from the real value.
+- **RMSE (Root Mean Squared Error)** metric punishes large errors more than small ones. Since it is higher than MAE, it indicates the model made a few large mistakes on some properties.
+
+**Overall:** The model is reliable and captures the main trends in the Utrecht housing market effectively.
+
+## 11.2 Actual vs Predicted Plot
+
+```{r}
+results <- data.frame(Actual = test$askingprice, Predicted = predictions)
+
+ggplot(results, aes(x = Actual, y = Predicted)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  geom_abline(intercept = 0, slope = 1, color = "darkred", linetype = "dashed", linewidth = 1) +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(title = paste("Actual vs Predicted (R2 =", round(r2_val, 4), ")"),
+       x = "Actual Price (k EUR)", y = "Predicted Price (k EUR)") +
+  theme_minimal()
+```
+
+# 12. Residual Analysis
+
+```{r}
+results$Residuals <- results$Actual - results$Predicted
+
+ggplot(results, aes(x = Predicted, y = Residuals)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  geom_hline(yintercept = 0, color = "darkred", linetype = "dashed") +
+  labs(title = "Residuals vs Predicted Values", x = "Predicted (k EUR)", y = "Residuals") +
+  theme_minimal()
+```
+
+```{r}
+ggplot(results, aes(x = Residuals)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  geom_vline(xintercept = 0, color = "darkred", linetype = "dashed") +
+  labs(title = "Distribution of Residuals", x = "Residuals (k EUR)", y = "Count") +
+  theme_minimal()
+```
+
+# 13. Prediction Function
+
+```{r}
+predict_price <- function(house_area, lot_area, rooms, bathrooms, age, lat, lon, dist_train) {
+  new_data <- data.frame(house_area = house_area, lot_area = lot_area, rooms = rooms,
+                         bathrooms = bathrooms, age = age, latitude = lat,
+                         longitude = lon, dist_from_train = dist_train)
+  new_scaled <- predict(preProcValues, new_data)
+  return(predict(model_final, new_scaled))
+}
+
+# Example predictions
+cat("=== EXAMPLE PREDICTIONS ===\n\n")
+
+ex1 <- predict_price(85, 0, 3, 1, 10, 52.09, 5.12, 2.0)
+cat("1. Apartment: 85 sq.m, 3 rooms, 1 bath, 10 years old, central\n")
+cat("   Predicted:", round(ex1, 1), "k EUR\n\n")
+
+ex2 <- predict_price(120, 150, 5, 2, 30, 52.10, 5.08, 3.5)
+cat("2. House: 120 sq.m, 5 rooms, 2 bath, 30 years old, suburban\n")
+cat("   Predicted:", round(ex2, 1), "k EUR\n")
+```
+
+# 14. Conclusion
+
+```{r}
+cat(" SUMMARY \n\n")
+cat("Dataset: Utrecht Housing (", nrow(housing_model), " properties)\n\n", sep = "")
+cat("Model: Support Vector Regression (RBF Kernel)\n\n")
+cat("Optimal Parameters:\n")
+cat("  - Cost (C):", tune_result$best.parameters$cost, "\n")
+cat("  - Gamma:", tune_result$best.parameters$gamma, "\n")
+cat("  - Epsilon:", tune_result$best.parameters$epsilon, "\n\n")
+cat("Performance:\n")
+cat("  - R-squared:", round(r2_val, 4), "\n")
+cat("  - RMSE:", round(rmse_val, 2), "k EUR\n")
+cat("  - MAE:", round(mae_val, 2), "k EUR\n")
+cat("  - MAPE:", round(mape_val, 2), "%\n")
+```
+

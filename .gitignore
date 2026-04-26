@@ -1,0 +1,8 @@
+# R related files
+.Rhistory
+.RData
+.Ruserdata
+
+# Project specific
+.Rproj.user/
+*.Rproj
